@@ -13,7 +13,8 @@ die Karte startet auf der aktuellen GPS-Position.
   abgefragt, entprellt. Ab Zoomstufe 11 aufwärts, darunter wäre die Abfrage zu groß.
 - **Persistenter Cache** (siehe unten): bereits geladene Gebiete kommen beim Wiederbesuch
   ohne Netzwerk direkt auf die Karte.
-- **Kategoriefilter** als Chips mit Trefferzahl; die Auswahl wird in `localStorage` gemerkt.
+- **Kategoriefilter** als Chips mit Trefferzahl im Kartenausschnitt; die Auswahl wird in
+  `localStorage` gemerkt.
   Ein Filterwechsel kostet keine Anfrage – es werden immer alle Kategorien geladen und nur
   clientseitig gefiltert.
 - **Seitenliste** aller Plätze im Ausschnitt, sortiert nach Entfernung zum eigenen Standort
@@ -47,7 +48,10 @@ benutzt dasselbe Raster. Eine Kachel wird aus der ersten Quelle bedient, die sie
    als **ein** kachelbündiges Rechteck raus.
 
 Weil Quelle 2 keine Rate-Limits kennt, darf die Karte im vorgebauten Gebiet weiter
-herausgezoomt sein (`MIN_ZOOM_STATIC` 9 statt `MIN_ZOOM_LIVE` 11).
+herausgezoomt sein (`MIN_ZOOM_STATIC` 9 statt `MIN_ZOOM_LIVE` 11). Gebremst wird dort nach
+der Zahl der Plätze laut Manifest (`MAX_PLACES_STATIC`, 30.000), nicht nach Kacheln – auf
+Zoom 9 deckt ein Desktop-Bildschirm rund 170 Kacheln ab, um Frankfurt sind das ~26.000
+Plätze. Live gilt weiter höchstens 32 Kacheln je Abfrage (`MAX_TILES_LIVE`).
 
 ### Vorgenerierte Kacheln
 

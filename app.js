@@ -18,7 +18,9 @@ const OVERPASS_ENDPOINTS = [
 
 const MIN_ZOOM_LIVE = 11;        // darunter wäre die Overpass-Abfrage zu groß
 const MIN_ZOOM_STATIC = 9;       // vorgenerierte Kacheln vertragen mehr Übersicht
-const MAX_TILES_PER_LOAD = 32;   // Bremse gegen zu viele gleichzeitige Kacheln
+const MAX_TILES_LIVE = 32;       // Kacheln je Overpass-Abfrage
+const MAX_PLACES_STATIC = 30000; // Plätze je Ladevorgang aus vorgenerierten Kacheln
+const LIVE_TIMEOUT_MS = 35000;
 const RESULT_LIMIT = 2000;       // pro Overpass-Abfrage
 const LIST_LIMIT = 120;          // Einträge in der Seitenliste
 const FALLBACK_VIEW = { center: [51.1, 10.4], zoom: 6 };  // Deutschland
@@ -26,12 +28,12 @@ const FALLBACK_VIEW = { center: [51.1, 10.4], zoom: 6 };  // Deutschland
 /* ------------------------------------------------------------------- State */
 
 const state = {
-  features: new Map(),           // "node/123" -> feature
-  markers: new Map(),            // "node/123" -> L.Marker
+  features: new Map(),           // "node/123" -> feature (samt .marker)
   clusters: {},                  // Kategorie -> L.MarkerClusterGroup
   enabled: loadEnabled(),
   tiles: new Map(),              // Kachelschlüssel -> Array<featureId> (bereits gezeichnet)
   userPos: null,                 // L.LatLng
+  userNavigated: false,          // selbst verschoben/gesucht – dann nicht ungefragt springen
   endpoint: 0,
   request: null,                 // laufender AbortController
   debounce: null,
@@ -147,15 +149,20 @@ function locate(userInitiated) {
         title: 'Dein Standort',
       }).addTo(map);
 
-      map.setView(state.userPos, Math.max(map.getZoom(), 14));
+      // Beim Start kann die Standortabfrage dauern. Wer inzwischen selbst
+      // navigiert hat, wird nicht zurückgerissen; der Punkt erscheint trotzdem.
+      if (userInitiated || !state.userNavigated) {
+        map.setView(state.userPos, Math.max(map.getZoom(), 14));
+      }
       hideStatus();
     },
     (err) => {
+      // Die Karte steht schon auf der Übersicht oder dort, wo jemand
+      // inzwischen hingesucht hat – also nur melden, nicht verschieben.
       const msg = err.code === err.PERMISSION_DENIED
         ? 'Standortzugriff abgelehnt – bitte oben einen Ort suchen.'
         : 'Standort nicht verfügbar – bitte oben einen Ort suchen.';
       showStatus(msg, 'error', 6000);
-      if (!userInitiated) map.setView(FALLBACK_VIEW.center, FALLBACK_VIEW.zoom);
     },
     { enableHighAccuracy: true, timeout: 10000, maximumAge: 60000 },
   );
@@ -167,6 +174,7 @@ document.getElementById('searchForm').addEventListener('submit', async (ev) => {
   ev.preventDefault();
   const q = document.getElementById('searchInput').value.trim();
   if (!q) return;
+  state.userNavigated = true;
   showStatus('Suche Ort …');
   try {
     const url = `https://nominatim.openstreetmap.org/search?format=jsonv2&limit=1&q=${encodeURIComponent(q)}`;
@@ -190,7 +198,8 @@ document.getElementById('searchForm').addEventListener('submit', async (ev) => {
 
 /* ------------------------------------------------------- Overpass-Abfrage */
 
-map.on('moveend zoomend', () => scheduleLoad());
+map.on('moveend', () => scheduleLoad());   // folgt auch auf jedes Zoomen
+map.on('dragstart', () => { state.userNavigated = true; });
 
 function scheduleLoad(delay = 500) {
   clearTimeout(state.debounce);
@@ -207,11 +216,16 @@ async function loadVisible() {
   const manifest = await Manifest.get();
   if (seq !== state.loadSeq) return;
 
-  const covered = manifest ? keys.filter((k) => k in manifest.tiles) : [];
-  const allStatic = covered.length === keys.length;
+  const allStatic = !!manifest && keys.every((k) => k in manifest.tiles);
 
-  if (map.getZoom() < (allStatic ? MIN_ZOOM_STATIC : MIN_ZOOM_LIVE)
-      || keys.length > MAX_TILES_PER_LOAD) {
+  // Statisch zählt die Zahl der Plätze (steht im Manifest), nicht die der Kacheln:
+  // auf Zoom 9 sind das auf einem Desktop-Bildschirm schnell 150 Kacheln.
+  const tooWide = allStatic
+    ? map.getZoom() < MIN_ZOOM_STATIC
+      || keys.reduce((n, k) => n + manifest.tiles[k], 0) > MAX_PLACES_STATIC
+    : map.getZoom() < MIN_ZOOM_LIVE || keys.length > MAX_TILES_LIVE;
+
+  if (tooWide) {
     showStatus('Weiter hineinzoomen, um Plätze zu laden.');
     renderList();
     return;
@@ -223,12 +237,14 @@ async function loadVisible() {
 
   const now = Date.now();
   const build = manifest?.built;
+  const fresh = [];
   const missing = [];
   for (const key of keys) {
     const tile = cached.get(key);
-    if (isTileFresh(tile, now, build)) applyTile(key, tile.f);
+    if (isTileFresh(tile, now, build)) fresh.push(tile);
     else missing.push(key);
   }
+  applyTiles(fresh);
   renderList();
   updateCacheInfo();
 
@@ -246,28 +262,39 @@ async function loadVisible() {
 
   if (seq === state.loadSeq) {
     const failed = results.find((r) => r.status === 'rejected');
-    if (failed) showStatus('Daten gerade nicht erreichbar – später erneut versuchen.', 'error', 6000);
-    else hideStatus();
+    if (failed) {
+      console.warn('Grillerei:', failed.reason);
+      showStatus('Daten gerade nicht erreichbar – später erneut versuchen.', 'error', 6000);
+    } else {
+      hideStatus();
+    }
   }
   renderList();
   updateCacheInfo();
 }
 
 /* Vorgenerierte Kacheln von GitHub Pages. Leere Kacheln stehen im Manifest mit
-   Anzahl 0 und kosten gar keine Anfrage. */
+   Anzahl 0 und kosten gar keine Anfrage. Was ankommt, wird verwendet, auch wenn
+   einzelne Kacheln fehlschlagen. */
 async function loadStaticTiles(keys, manifest, seq) {
   if (!keys.length) return;
 
-  const tiles = await Promise.all(keys.map(async (key) => {
-    if (!manifest.tiles[key]) return { k: key, ts: Date.now(), b: manifest.built, f: [] };
-    const res = await fetch(`${DATA_URL}${key}.json`);
+  const ts = Date.now();
+  const results = await Promise.allSettled(keys.map(async (key) => {
+    if (!manifest.tiles[key]) return { k: key, ts, b: manifest.built, f: [] };
+    // Der Build-Stempel in der URL verhindert, dass eine noch im HTTP-Cache
+    // liegende Kachel des Vorgängers als aktueller Build gespeichert wird.
+    const res = await fetch(`${DATA_URL}${key}.json?b=${encodeURIComponent(manifest.built)}`);
     if (!res.ok) throw new Error(`Kachel ${key}: HTTP ${res.status}`);
-    return { k: key, ts: Date.now(), b: manifest.built, f: await res.json() };
+    return { k: key, ts, b: manifest.built, f: await res.json() };
   }));
 
+  const tiles = results.filter((r) => r.status === 'fulfilled').map((r) => r.value);
   await TileCache.putMany(tiles);
-  if (seq !== state.loadSeq) return;
-  for (const tile of tiles) applyTile(tile.k, tile.f);
+  if (seq === state.loadSeq) applyTiles(tiles);
+
+  const failed = results.find((r) => r.status === 'rejected');
+  if (failed) throw failed.reason;
 }
 
 /* Alles außerhalb des vorgebauten Gebiets: eine Overpass-Abfrage über das
@@ -279,7 +306,12 @@ async function loadLiveTiles(keys, now, seq) {
   if (state.request) state.request.abort();
   const controller = new AbortController();
   state.request = controller;
-  const timer = setTimeout(() => controller.abort(), 35000);
+  // Eigener Grund: ein Timeout ist ein Fehler und darf nicht wie der gewollte
+  // Abbruch durch einen neueren Ladevorgang stillschweigend verschluckt werden.
+  const timer = setTimeout(
+    () => controller.abort(new DOMException('Overpass antwortet nicht', 'TimeoutError')),
+    LIVE_TIMEOUT_MS,
+  );
 
   try {
     const data = await queryOverpass(buildQuery(env), controller.signal);
@@ -291,8 +323,7 @@ async function loadLiveTiles(keys, now, seq) {
     if (elements.length < RESULT_LIMIT) await TileCache.putMany(tiles);
     else console.warn('Grillerei: Overpass-Limit erreicht, Ausschnitt nicht gecacht');
 
-    if (seq !== state.loadSeq) return;
-    for (const tile of tiles) applyTile(tile.k, tile.f);
+    if (seq === state.loadSeq) applyTiles(tiles);
   } catch (err) {
     if (err.name !== 'AbortError') throw err;
   } finally {
@@ -362,10 +393,13 @@ async function queryOverpass(query, signal) {
         signal,
       });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = await res.json();
+      // Timeout oder Speicherlimit auf dem Server: trotzdem 200, aber unvollständig.
+      if (/runtime error/i.test(data.remark || '')) throw new Error(`Overpass: ${data.remark}`);
       state.endpoint = (state.endpoint + attempt) % OVERPASS_ENDPOINTS.length;
-      return await res.json();
+      return data;
     } catch (err) {
-      if (err.name === 'AbortError') throw err;
+      if (signal.aborted) throw err;
       lastError = err;
     }
   }
@@ -374,51 +408,76 @@ async function queryOverpass(query, signal) {
 
 /* ------------------------------------------------------- Ergebnisse einbauen */
 
-/* Eine Kachel auf die Karte bringen. Wird eine bereits gezeichnete Kachel mit
+/* Kacheln auf die Karte bringen. Wird eine bereits gezeichnete Kachel mit
    frischen Daten überschrieben, verschwinden zwischenzeitlich in OSM gelöschte
-   Plätze wieder. */
-function applyTile(key, records) {
-  const prev = state.tiles.get(key);
-  const nextIds = new Set(records.map((r) => r.i));
+   Plätze wieder. Die Marker gehen gesammelt je Kategorie an die Cluster –
+   einzeln eingefügt wird das bei Tausenden Plätzen (Zoom 9–10) spürbar zäh. */
+function applyTiles(tiles) {
+  const added = new Set();
+  const removed = [];
+  const drop = (id) => {
+    const feature = state.features.get(id);
+    state.features.delete(id);
+    if (!added.delete(feature)) removed.push(feature);
+  };
 
-  if (prev) {
-    if (prev.length === nextIds.size && prev.every((id) => nextIds.has(id))) return;
-    for (const id of prev) if (!nextIds.has(id)) removeFeature(id);
+  for (const { k: key, f: records } of tiles) {
+    const prev = state.tiles.get(key);
+    const nextIds = new Set(records.map((r) => r.i));
+    if (prev && prev.length === nextIds.size && prev.every((id) => nextIds.has(id))) continue;
+
+    // Nur entfernen, was noch dieser Kachel gehört: ein über die Kachelgrenze
+    // verschobener Platz kann schon aus seiner neuen Kachel gezeichnet sein.
+    for (const id of prev || []) {
+      if (!nextIds.has(id) && state.features.get(id)?.tile === key) drop(id);
+    }
+    for (const record of records) {
+      if (!(record.c in CATEGORIES)) continue;   // Daten neuer als dieses Script
+      const existing = state.features.get(record.i);
+      if (existing?.tile === key) continue;
+      if (existing) drop(record.i);
+      const feature = createFeature(record, key);
+      state.features.set(feature.id, feature);
+      added.add(feature);
+    }
+    state.tiles.set(key, [...nextIds]);
   }
 
-  for (const record of records) addFeature(record);
-  state.tiles.set(key, [...nextIds]);
-  updateCounts();
+  for (const [cat, markers] of groupMarkers(removed)) state.clusters[cat].removeLayers(markers);
+  for (const [cat, markers] of groupMarkers(added)) {
+    const group = state.clusters[cat];
+    // Liegt die Gruppe nicht auf der Karte (Kategorie ausgeblendet), prüft
+    // addLayers jeden Marker linear gegen die Warteliste – einzeln ist dort O(1).
+    if (map.hasLayer(group)) group.addLayers(markers);
+    else for (const marker of markers) group.addLayer(marker);
+  }
 }
 
-function addFeature(record) {
-  if (state.features.has(record.i)) return;
+function groupMarkers(features) {
+  const byCat = new Map();
+  for (const f of features) {
+    if (!byCat.has(f.category)) byCat.set(f.category, []);
+    byCat.get(f.category).push(f.marker);
+  }
+  return byCat;
+}
 
+function createFeature(record, tile) {
   const [type, osmId] = record.i.split('/');
   const tags = record.t || {};
   const feature = {
     id: record.i,
     type,
     osmId,
+    tile,
     category: record.c,
     latlng: L.latLng(record.y, record.x),
     name: tags.name || CATEGORIES[record.c].label,
     unnamed: !tags.name,
     tags,
   };
-
-  state.features.set(feature.id, feature);
-  const marker = createMarker(feature);
-  state.markers.set(feature.id, marker);
-  state.clusters[feature.category].addLayer(marker);
-}
-
-function removeFeature(id) {
-  const feature = state.features.get(id);
-  const marker = state.markers.get(id);
-  if (marker && feature) state.clusters[feature.category].removeLayer(marker);
-  state.features.delete(id);
-  state.markers.delete(id);
+  feature.marker = createMarker(feature);
+  return feature;
 }
 
 function createMarker(feature) {
@@ -475,9 +534,8 @@ function popupHtml(feature) {
   return el;
 }
 
-function updateCounts() {
-  const tally = {};
-  for (const f of state.features.values()) tally[f.category] = (tally[f.category] || 0) + 1;
+/* Trefferzahl je Kategorie im Kartenausschnitt – auch für ausgeblendete. */
+function updateCounts(tally) {
   for (const key of Object.keys(CATEGORIES)) {
     const el = filtersEl.querySelector(`[data-count="${key}"]`);
     if (el) el.textContent = tally[key] ? String(tally[key]) : '';
@@ -503,10 +561,15 @@ function renderList() {
   const bounds = map.getBounds();
   const ref = state.userPos || map.getCenter();
 
-  const visible = [...state.features.values()]
-    .filter((f) => state.enabled.has(f.category) && bounds.contains(f.latlng))
-    .map((f) => ({ f, dist: ref.distanceTo(f.latlng) }))
-    .sort((a, b) => a.dist - b.dist);
+  const tally = {};
+  const visible = [];
+  for (const f of state.features.values()) {
+    if (!bounds.contains(f.latlng)) continue;
+    tally[f.category] = (tally[f.category] || 0) + 1;
+    if (state.enabled.has(f.category)) visible.push({ f, dist: ref.distanceTo(f.latlng) });
+  }
+  visible.sort((a, b) => a.dist - b.dist);
+  updateCounts(tally);
 
   countEl.textContent = visible.length
     ? `${visible.length} ${visible.length === 1 ? 'Platz' : 'Plätze'} im Kartenausschnitt`
@@ -551,8 +614,9 @@ function renderList() {
 }
 
 function focusFeature(feature) {
-  const marker = state.markers.get(feature.id);
-  if (!marker) return;
+  // Die Liste kann einen Platz zeigen, der inzwischen ersetzt wurde.
+  if (state.features.get(feature.id) !== feature) return;
+  const { marker } = feature;
   // zoomToShowLayer zoomt so weit hinein, bis der Marker nicht mehr geclustert ist.
   state.clusters[feature.category].zoomToShowLayer(marker, () => {
     map.panTo(feature.latlng);
@@ -584,8 +648,8 @@ async function updateCacheInfo() {
 document.getElementById('cacheClear').addEventListener('click', async () => {
   await TileCache.clear();
   state.tiles.clear();
-  for (const id of [...state.features.keys()]) removeFeature(id);
-  updateCounts();
+  state.features.clear();
+  for (const group of Object.values(state.clusters)) group.clearLayers();
   renderList();
   updateCacheInfo();
   showStatus('Cache geleert.', '', 3000);
