@@ -1,0 +1,11 @@
+# Hält die Actions in .github/workflows aktuell. Leaflet liegt unter vendor/
+# ohne package.json und wird von Hand aktualisiert (siehe README).
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    groups:
+      actions:
+        patterns: ['*']

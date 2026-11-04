@@ -72,11 +72,24 @@ Grenzkacheln vollständig. Anpassen über `DEFAULT_BBOX` im Skript oder `GRILLER
 GRILLEREI_BBOX="52.40,13.20,52.60,13.50" node tools/build-data.js --out data
 ```
 
-Gebaut wird von `.github/workflows/data.yml`: montags per Cron und manuell per
+Gebaut wird von `.github/workflows/data.yml`, einmal pro Woche nachts, und manuell per
 *workflow_dispatch* (dort lässt sich die Bbox überschreiben). Geänderte Kacheln werden
-committet, danach stößt der Workflow das Pages-Deployment an (ein Push mit dem
-`GITHUB_TOKEN` löst selbst keine `on: push`-Workflows aus – daher der `workflow_run`-
-Trigger in `pages.yml`).
+committet, danach stößt der Workflow das Pages-Deployment per `gh workflow run` an (ein
+Push mit dem `GITHUB_TOKEN` löst selbst keine `on: push`-Workflows aus).
+
+Wann gebaut wird: Overpass ist tagsüber überlastet, und GitHub startet geplante Läufe oft
+Stunden zu spät – der frühere Termin montags 03:17 UTC lief ab Ende August erst zwischen
+8 und 13 Uhr UTC an, mit drei- bis viermal so vielen Fehlversuchen wie die Läufe um 4 Uhr
+und drei Abbrüchen in neun Wochen. Deshalb gibt es drei Termine (Sa, So, Mo je 01:47 UTC),
+und ein vorgeschalteter Job entscheidet:
+
+- Stand jünger als 4 Tage → nichts zu tun (diese Woche schon gebaut).
+- Start zwischen 22 und 5 Uhr UTC → bauen.
+- Später gestartet → aussetzen, die nächste Nacht übernimmt.
+- Stand älter als 10 Tage → trotzdem bauen, damit die Daten nicht beliebig veralten.
+
+Scheitert ein Lauf, versucht es so die nächste Nacht erneut – mit den Blöcken, die schon
+im Zwischenspeicher liegen.
 
 Stand des ersten Builds: **119.150 Plätze in 1496 Kacheln, 9,1 MB**, Manifest 24 kB.
 Pro Lauf ändern sich nur einzelne Kacheln.
@@ -132,10 +145,13 @@ data/                         vorgenerierte Kacheln (von der Action gebaut)
 vendor/                       Leaflet 1.9.4 + Leaflet.markercluster 1.5.3 (BSD-2 / MIT)
 .github/workflows/pages.yml   Deploy nach GitHub Pages
 .github/workflows/data.yml    wöchentlicher Datenbuild
+.github/dependabot.yml        hält die Actions aktuell (monatlich, ein gebündelter PR)
 .nojekyll                     kein Jekyll-Processing bei Branch-Deployment
 ```
 
-Bibliotheken aktualisieren (nur bei Bedarf, Versionen in den Dateiköpfen):
+Bibliotheken aktualisieren (nur bei Bedarf, Versionen in den Dateiköpfen). Stand 11/2026
+ist Leaflet 1.9.4 die aktuelle stabile Version; Leaflet 2.0 ist noch Beta, und
+Leaflet.markercluster 1.5.3 setzt Leaflet 1.x voraus – ein Umstieg geht nur gemeinsam:
 
 ```bash
 curl -sSfL -o vendor/leaflet.css https://unpkg.com/leaflet@1.9.4/dist/leaflet.css

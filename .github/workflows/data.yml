@@ -1,8 +1,13 @@
 name: Platzdaten aktualisieren
 
+# Overpass ist tagsüber überlastet (europäische Arbeitszeit), und GitHub startet
+# geplante Läufe oft Stunden zu spät – ein einzelner Termin landet so leicht mitten
+# im Tag. Daher drei Nächte zur Auswahl; der Wächter unten lässt nur einen Lauf
+# pro Woche bauen, und nur, wenn er tatsächlich nachts startet. Scheitert eine
+# Nacht, übernimmt die nächste.
 on:
   schedule:
-    - cron: '17 3 * * 1'      # montags 03:17 UTC
+    - cron: '47 1 * * 6,0,1'  # Sa, So, Mo 01:47 UTC – nicht zur vollen Stunde
   workflow_dispatch:
     inputs:
       bbox:
@@ -11,28 +16,66 @@ on:
         type: string
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: data
   cancel-in-progress: false
 
 jobs:
-  build:
+  # Entscheidet, ob dieser Termin baut. Manuelle Läufe bauen immer.
+  gate:
     runs-on: ubuntu-latest
+    outputs:
+      build: ${{ steps.check.outputs.build }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: data/index.json
+          sparse-checkout-cone-mode: false
+
+      - id: check
+        env:
+          MIN_AGE_H: 96       # jünger: diese Woche schon gebaut
+          FORCE_AGE_H: 240    # älter: auch tagsüber bauen, statt weiter zu warten
+          QUIET_FROM: 22      # ruhiges Fenster in UTC, Start bis vor QUIET_UNTIL
+          QUIET_UNTIL: 5
+        run: |
+          decide() { echo "$2"; echo "build=$1" >> "$GITHUB_OUTPUT"; exit 0; }
+
+          [ "$GITHUB_EVENT_NAME" = schedule ] || decide true "Manuell gestartet – kein Zeitfenster."
+
+          built=$(jq -r '.built // empty' data/index.json 2>/dev/null || true)
+          [ -n "$built" ] || decide true "Noch kein Datenstand vorhanden."
+
+          age_h=$(( ($(date -u +%s) - $(date -u -d "$built" +%s)) / 3600 ))
+          hour=$(( 10#$(date -u +%H) ))
+
+          (( age_h < MIN_AGE_H )) && decide false "Stand vom $built ist erst ${age_h} h alt – nichts zu tun."
+          (( age_h >= FORCE_AGE_H )) && decide true "Stand ist ${age_h} h alt – Bau auch außerhalb der Nacht."
+          (( hour >= QUIET_FROM || hour < QUIET_UNTIL )) && decide true "Start ${hour} Uhr UTC, Stand ${age_h} h alt – baue."
+          decide false "::notice::Start erst ${hour} Uhr UTC, Overpass ist dann überlastet – die nächste Nacht übernimmt."
+
+  build:
+    needs: gate
+    if: needs.gate.outputs.build == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write   # Datencommit
+      actions: write    # Pages-Deployment anstoßen
     # Overpass wird blockweise abgefragt, mit Pausen und Wiederholungen.
     timeout-minutes: 180
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
-          node-version: '22'
+          node-version: '26'
 
       # Gelungene Blöcke überleben einen Fehlschlag: ein erneuter Lauf holt nur
       # noch, was fehlt, statt alles nochmal bei Overpass anzufragen.
       - name: Zwischenspeicher der Blöcke laden
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: .overpass-chunks
           key: overpass-chunks-${{ github.run_id }}-${{ github.run_attempt }}
@@ -46,7 +89,7 @@ jobs:
       # Auch nach einem Fehlschlag sichern – genau dann bringt er am meisten.
       - name: Zwischenspeicher der Blöcke sichern
         if: always()
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: .overpass-chunks
           key: overpass-chunks-${{ github.run_id }}-${{ github.run_attempt }}
@@ -63,5 +106,13 @@ jobs:
             exit 0
           fi
           git commit -m "Platzdaten aktualisiert ($(date -u +%Y-%m-%d))"
+          # Der Build läuft Stunden – wurde inzwischen auf main gepusht, sonst
+          # scheitert der Push als non-fast-forward.
+          git pull --rebase --quiet origin "$GITHUB_REF_NAME"
           git push
           git --no-pager diff --stat HEAD~1 -- data | tail -1
+          # Ein Push mit dem GITHUB_TOKEN löst keine push-Workflows aus,
+          # workflow_dispatch dagegen schon. So wird nur nach neuen Daten deployt.
+          gh workflow run pages.yml --ref "$GITHUB_REF_NAME"
+        env:
+          GH_TOKEN: ${{ github.token }}
