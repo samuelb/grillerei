@@ -8,7 +8,11 @@
    Client weiß dadurch, wo er statisch ausliefern kann und wo er auf Overpass
    zurückfallen muss.
 
-   Aufruf:  node tools/build-data.js [--chunks N] [--out data]
+   Scheitert ein Block hartnäckig, kommt er nach den übrigen ein zweites Mal
+   dran. Fehlt er danach immer noch, wird er aus dem bisherigen Stand in data/
+   übernommen – solange das nur wenige Blöcke betrifft.
+
+   Aufruf:  node tools/build-data.js [--chunks N] [--out data] [--budget-min 150]
    Env:     GRILLEREI_BBOX="süd,west,nord,ost"   überschreibt den Bereich
 
    Ausgabe: data/index.json          Manifest: Kachel -> Anzahl Plätze
@@ -27,10 +31,14 @@ const DEFAULT_BBOX = { south: 45.7, west: 5.7, north: 55.2, east: 17.3 };
 
 const CHUNK_TILES = 8;              // Kacheln je Blockkante
 const REQUEST_PAUSE_MS = 8000;      // Pause zwischen Blöcken, Overpass zuliebe
-const MAX_ATTEMPTS = 8;
+const FIRST_PASS_ATTEMPTS = 4;      // danach erst die übrigen Blöcke abarbeiten
+const RETRY_PASS_ATTEMPTS = 4;      // zweiter Anlauf am Ende des Laufs
 const BACKOFF_BASE_MS = 30000;
 const BACKOFF_MAX_MS = 300000;
+const REQUEST_TIMEOUT_MS = 300000;
 const RESULT_LIMIT = 20000;
+const BUDGET_MIN = 150;             // Job-Timeout ist 180 min; Rest für Cache und Commit
+const MAX_FALLBACK_SHARE = 0.25;    // höchstens so viele Blöcke aus dem bisherigen Stand
 const CHUNK_CACHE_DIR = '.overpass-chunks';
 const CHUNK_MAX_AGE_MS = 3 * 24 * 60 * 60 * 1000;
 
@@ -42,14 +50,15 @@ const ENDPOINTS = [
   'https://overpass.private.coffee/api/interpreter',
 ];
 
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const sleep = (ms) => new Promise((r) => setTimeout(r, Math.max(0, ms)));
 
 function parseArgs(argv) {
-  const args = { out: 'data', chunks: null, cacheDir: CHUNK_CACHE_DIR };
+  const args = { out: 'data', chunks: null, cacheDir: CHUNK_CACHE_DIR, budgetMin: BUDGET_MIN };
   for (let i = 2; i < argv.length; i++) {
     if (argv[i] === '--out') args.out = argv[++i];
     else if (argv[i] === '--chunks') args.chunks = Number(argv[++i]);
     else if (argv[i] === '--cache-dir') args.cacheDir = argv[++i];
+    else if (argv[i] === '--budget-min') args.budgetMin = Number(argv[++i]);
   }
   return args;
 }
@@ -115,12 +124,17 @@ async function slotWaitMs(endpoint) {
   }
 }
 
-async function fetchChunk(chunk, index, total) {
+/* Einen Block abfragen. Wirft nach `attempts` Fehlversuchen oder wenn das
+   Zeitbudget aufgebraucht ist. Fehler mit `fatal` sind keine Aussetzer, sondern
+   ein Problem des Builds selbst: kein neuer Versuch, kein Rückgriff auf den
+   bisherigen Stand. */
+async function fetchChunk(chunk, label, attempts, deadline) {
   const query = buildQuery(chunk);
-  const label = `[${index + 1}/${total}]`;
 
-  for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+  for (let attempt = 1; attempt <= attempts; attempt++) {
+    if (Date.now() >= deadline) throw new Error('Zeitbudget erschöpft');
     const endpoint = ENDPOINTS[(attempt - 1) % ENDPOINTS.length];
+    const host = new URL(endpoint).host;
     let retryAfterMs = null;
 
     try {
@@ -129,7 +143,7 @@ async function fetchChunk(chunk, index, total) {
         // Ohne erkennbaren User-Agent antwortet overpass-api.de mit 406.
         headers: { 'User-Agent': USER_AGENT, Accept: 'application/json' },
         body: new URLSearchParams({ data: query }),
-        signal: AbortSignal.timeout(300000),
+        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
       });
 
       if (res.status === 429) {
@@ -138,19 +152,27 @@ async function fetchChunk(chunk, index, total) {
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
 
       const data = await res.json();
+      // Läuft die Abfrage auf dem Server in Timeout oder Speicherlimit, antwortet
+      // Overpass trotzdem mit 200 – die Elemente sind dann unvollständig.
+      if (/runtime error/i.test(data.remark || '')) throw new Error(data.remark);
+
       const elements = data.elements || [];
       if (elements.length >= RESULT_LIMIT) {
-        throw new Error(`Overpass-Limit erreicht (${elements.length}) – Block zu groß`);
-      }
-      console.log(`  ${label} ${elements.length} Objekte  (${endpoint.split('/')[2]})`);
-      return elements;
-    } catch (err) {
-      if (attempt === MAX_ATTEMPTS) {
-        console.warn(`  ${label} Versuch ${attempt} fehlgeschlagen: ${err.message}`);
+        const err = new Error(`Overpass-Limit erreicht (${elements.length}) – Block zu groß, CHUNK_TILES verkleinern`);
+        err.fatal = true;
         throw err;
       }
-      const wait = retryAfterMs ?? Math.min(BACKOFF_BASE_MS * 2 ** (attempt - 1), BACKOFF_MAX_MS);
-      console.warn(`  ${label} Versuch ${attempt} fehlgeschlagen: ${err.message} – erneut in ${Math.round(wait / 1000)}s`);
+      console.log(`  ${label} ${elements.length} Objekte  (${host})`);
+      return elements;
+    } catch (err) {
+      if (err.fatal) throw err;
+      const backoff = Math.min(BACKOFF_BASE_MS * 2 ** (attempt - 1), BACKOFF_MAX_MS);
+      const wait = Math.min(retryAfterMs ?? backoff, deadline - Date.now());
+      if (attempt === attempts || wait <= 0) {
+        console.warn(`  ${label} Versuch ${attempt} fehlgeschlagen: ${err.message}  (${host})`);
+        throw err;
+      }
+      console.warn(`  ${label} Versuch ${attempt} fehlgeschlagen: ${err.message}  (${host}) – erneut in ${Math.round(wait / 1000)}s`);
       await sleep(wait);
     }
   }
@@ -180,8 +202,37 @@ function writeChunkCache(dir, chunk, elements) {
   fs.writeFileSync(chunkCachePath(dir, chunk), JSON.stringify({ ts: Date.now(), elements }));
 }
 
+/* Der bisher veröffentlichte Stand im Ausgabeverzeichnis – Rückfallebene für
+   Blöcke, die Overpass in diesem Lauf partout nicht liefert. Muss gelesen
+   werden, bevor die Ausgabe überschrieben wird. */
+function readPrevious(dir) {
+  let manifest;
+  try {
+    manifest = JSON.parse(fs.readFileSync(path.join(dir, 'index.json'), 'utf8'));
+  } catch {
+    return null;
+  }
+  if (manifest.zoom !== CACHE_ZOOM) return null;
+
+  return {
+    built: manifest.built,
+    /* Alle Plätze der Kacheln, oder null, wenn der Stand sie nicht vollständig hat. */
+    records(keys) {
+      if (!keys.every((k) => k in manifest.tiles)) return null;
+      try {
+        return keys.flatMap((k) => (manifest.tiles[k]
+          ? JSON.parse(fs.readFileSync(path.join(dir, `${k}.json`), 'utf8'))
+          : []));
+      } catch {
+        return null;
+      }
+    },
+  };
+}
+
 async function main() {
   const args = parseArgs(process.argv);
+  const deadline = Date.now() + args.budgetMin * 60 * 1000;
   const bbox = bboxFromEnv();
   let chunks = chunksFor(bbox);
   if (args.chunks) chunks = chunks.slice(0, args.chunks);
@@ -190,31 +241,83 @@ async function main() {
   console.log(`Bereich: ${JSON.stringify(bbox)}`);
   console.log(`Zoom ${CACHE_ZOOM}: ${tileCount} Kacheln in ${chunks.length} Blöcken\n`);
 
-  const byTile = new Map();
-  for (const chunk of chunks) for (const key of chunk.keys) byTile.set(key, []);
+  const outDir = path.resolve(args.out);
+  const previous = readPrevious(outDir);
 
-  const seen = new Set();
+  const results = new Map();               // Block -> Datensätze
+  const label = (chunk) => `[${chunks.indexOf(chunk) + 1}/${chunks.length}]`;
   let skipped = 0, fetched = 0, reused = 0;
+  let lastRequest = 0;
 
-  for (const [index, chunk] of chunks.entries()) {
-    let records = readChunkCache(args.cacheDir, chunk);
-
-    if (records) {
-      reused++;
-      console.log(`  [${index + 1}/${chunks.length}] ${records.length} Plätze aus Zwischenspeicher`);
-    } else {
-      const elements = await fetchChunk(chunk, index, chunks.length);
-      records = [];
+  /* Holt einen Block und legt ihn ab. false heißt: diesmal nicht bekommen. */
+  async function tryFetch(chunk, attempts) {
+    if (Date.now() >= deadline) {
+      console.warn(`  ${label(chunk)} übersprungen: Zeitbudget erschöpft`);
+      return false;
+    }
+    await sleep(lastRequest + REQUEST_PAUSE_MS - Date.now());   // Overpass zuliebe
+    try {
+      const elements = await fetchChunk(chunk, label(chunk), attempts, deadline);
+      const records = [];
       for (const el of elements) {
         const record = toRecord(el);
         if (record) records.push(record); else skipped++;
       }
       writeChunkCache(args.cacheDir, chunk, records);
+      results.set(chunk, records);
       fetched++;
-      if (index < chunks.length - 1) await sleep(REQUEST_PAUSE_MS);
+      return true;
+    } catch (err) {
+      if (err.fatal) throw err;
+      return false;
+    } finally {
+      lastRequest = Date.now();
     }
+  }
 
-    for (const record of records) {
+  // Ein Block, der hartnäckig scheitert, hält die übrigen nicht auf: Overpass-
+  // Aussetzer dauern selten so lange wie ein ganzer Durchgang.
+  const failed = [];
+  for (const chunk of chunks) {
+    const cached = readChunkCache(args.cacheDir, chunk);
+    if (cached) {
+      results.set(chunk, cached);
+      reused++;
+      console.log(`  ${label(chunk)} ${cached.length} Plätze aus Zwischenspeicher`);
+    } else if (!await tryFetch(chunk, FIRST_PASS_ATTEMPTS)) {
+      failed.push(chunk);
+    }
+  }
+
+  const missing = [];
+  if (failed.length) console.log(`\nZweiter Anlauf für ${failed.length} ${failed.length === 1 ? 'Block' : 'Blöcke'}`);
+  for (const chunk of failed) {
+    if (!await tryFetch(chunk, RETRY_PASS_ATTEMPTS)) missing.push(chunk);
+  }
+
+  // Was jetzt noch fehlt, kommt aus dem bisherigen Stand: eine Woche alte Plätze
+  // sind besser als ein ganz ausgefallenes Update. Aber nur für wenige Blöcke –
+  // sonst wäre der "neue" Build im Wesentlichen der alte.
+  if (missing.length) {
+    const limit = Math.floor(chunks.length * MAX_FALLBACK_SHARE);
+    if (missing.length > limit) {
+      throw new Error(`${missing.length} von ${chunks.length} Blöcken fehlen – höchstens ${limit} dürfen aus dem bisherigen Stand kommen`);
+    }
+    for (const chunk of missing) {
+      const records = previous?.records(chunk.keys);
+      if (!records) throw new Error(`Block ${label(chunk)} fehlt und ist im bisherigen Stand nicht enthalten`);
+      results.set(chunk, records);
+      // ::warning:: erscheint in GitHub Actions als Annotation am Lauf.
+      console.log(`::warning::Block ${label(chunk)} aus dem Stand vom ${previous.built} übernommen (${records.length} Plätze)`);
+    }
+  }
+
+  const byTile = new Map();
+  for (const chunk of chunks) for (const key of chunk.keys) byTile.set(key, []);
+
+  const seen = new Set();
+  for (const chunk of chunks) {
+    for (const record of results.get(chunk)) {
       if (seen.has(record.i)) continue;      // Blockränder können überlappen
       const bucket = byTile.get(Tiles.keyFor(record.y, record.x));
       if (!bucket) continue;                 // außerhalb des Bereichs
@@ -225,7 +328,6 @@ async function main() {
 
   /* Schreiben. data/ wird vorher geleert, damit verschwundene Kacheln nicht
      als Leichen liegen bleiben. */
-  const outDir = path.resolve(args.out);
   fs.rmSync(outDir, { recursive: true, force: true });
 
   const manifest = { zoom: CACHE_ZOOM, built: new Date().toISOString(), bbox, tiles: {} };
@@ -245,21 +347,21 @@ async function main() {
 
   fs.writeFileSync(path.join(outDir, 'index.json'), JSON.stringify(manifest));
 
-  const bytes = execSize(outDir);
+  const bytes = dirSize(outDir);
   const size = bytes > 1024 * 1024
     ? `${(bytes / 1024 / 1024).toFixed(1)} MB`
     : `${(bytes / 1024).toFixed(0)} kB`;
 
-  console.log(`\n${chunks.length} Blöcke: ${fetched} abgefragt, ${reused} aus Zwischenspeicher`);
+  console.log(`\n${chunks.length} Blöcke: ${fetched} abgefragt, ${reused} aus Zwischenspeicher, ${missing.length} aus bisherigem Stand`);
   console.log(`${total} Plätze in ${written} Kacheln (${byTile.size - written} leer)`);
   if (skipped) console.log(`${skipped} Objekte ohne Koordinate oder Kategorie übersprungen`);
   console.log(`Ausgabe: ${outDir} – ${size}`);
 }
 
-function execSize(dir) {
+function dirSize(dir) {
   let bytes = 0;
   for (const entry of fs.readdirSync(dir, { withFileTypes: true, recursive: true })) {
-    if (entry.isFile()) bytes += fs.statSync(path.join(entry.parentPath || entry.path, entry.name)).size;
+    if (entry.isFile()) bytes += fs.statSync(path.join(entry.parentPath, entry.name)).size;
   }
   return bytes;
 }

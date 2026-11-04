@@ -84,13 +84,24 @@ Pro Lauf ändern sich nur einzelne Kacheln.
 Overpass ist unter Last unzuverlässig – der erste vollständige Lauf brauchte 30 Abfragen
 und 24 Fehlversuche (429/502/504). Deshalb:
 
-- 8 Versuche je Block mit exponentiellem Backoff bis 5 min, `Retry-After` wird beachtet,
+- Je Block 4 Versuche mit exponentiellem Backoff bis 5 min, `Retry-After` wird beachtet,
   bei 429 fragt der Build `/api/status` und wartet gezielt auf den freien Slot.
+- Ein Block, der dabei scheitert, hält die übrigen nicht auf: Er kommt nach dem ersten
+  Durchgang mit weiteren 4 Versuchen noch einmal dran.
+- Fehlt er danach immer noch, wird er aus dem bisherigen Stand in `data/` übernommen und
+  als Warnung am Lauf vermerkt – eine Woche alte Plätze sind besser als ein ausgefallenes
+  Update. Das gilt für höchstens ein Viertel der Blöcke (`MAX_FALLBACK_SHARE`), sonst
+  bricht der Build ab.
+- Zeitbudget 150 min (`--budget-min`), danach wird nichts Neues mehr angefragt. So bleibt
+  vor dem Job-Timeout von 180 min Zeit für Zwischenspeicher und Commit.
 - Erfolgreiche Blöcke landen in `.overpass-chunks` und werden von der Action über Läufe
   hinweg gecacht (3 Tage haltbar). Ein Neustart nach einem Fehlschlag holt nur, was fehlt –
   aus dem Zwischenspeicher läuft der komplette Build in unter einer Minute.
-- Kachelt eine Antwort ans Overpass-Limit, bricht der Build ab, statt einen unvollständigen
-  Datenstand zu veröffentlichen.
+- Läuft eine Abfrage auf dem Server in Timeout oder Speicherlimit, antwortet Overpass
+  trotzdem mit 200 und unvollständigen Daten; das wird an `remark` erkannt und wie ein
+  Fehler behandelt (im Build wie im Browser).
+- Kachelt eine Antwort ans Overpass-Limit, bricht der Build sofort ab, statt einen
+  unvollständigen Datenstand zu veröffentlichen – dann ist `CHUNK_TILES` zu groß.
 
 Ändern sich Filter oder Klassifizierung in `categories.js`, muss der Zwischenspeicher
 verworfen werden – er enthält bereits klassifizierte Datensätze.
